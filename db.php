@@ -73,6 +73,31 @@ trait DeutscheBahnApiRequest {
 	}
 
 	/*
+	* Name of a station by its EVA number, cached for the lifetime of the
+	* process. Special services have no destination in the board, but the
+	* zuglaufId contains the EVA number of the last (first for arrivals) stop.
+	* Returns null if the lookup failed.
+	*/
+	private function stationNameByEva($eva) {
+		static $names = Array();
+		if (!isset($names[$eva])) {
+			$headers = Array(
+				"Accept: application/x.db.vendo.mob.location.v3+json",
+			);
+			try {
+				$json = $this->requestJson("https://app.services-bahn.de/mob/location/details/".(int)$eva, $headers);
+			} catch (DeutscheBahnApiException $e) {
+				return null;
+			}
+			if (!isset($json->haltName) || !is_string($json->haltName)) {
+				return null;
+			}
+			$names[$eva] = $json->haltName;
+		}
+		return $names[$eva];
+	}
+
+	/*
 	* Fetch the full run of a train by its zuglaufId.
 	*/
 	private function fetchTrainRun($trainRunId) {
@@ -101,9 +126,11 @@ class DeutscheBahnJourney {
 	private $productShort;
 	private $line;
 	private $trainRunId;
+	private $special;
 
-	public function __construct($time, $realTime, $delay, $notes, $platform, $newPlatform, $depStation, $target, $product, $line, $trainRunId = NULL) {
+	public function __construct($time, $realTime, $delay, $notes, $platform, $newPlatform, $depStation, $target, $product, $line, $trainRunId = NULL, $special = false) {
 		$this->trainRunId   = $trainRunId;
+		$this->special      = $special;
 		$this->time         = $time;
 		$this->realTime     = $realTime;
 		$this->delay        = $delay;
@@ -211,6 +238,13 @@ class DeutscheBahnJourney {
 	*/
 	public function getTrainRun() {
 		return $this->fetchTrainRun($this->trainRunId);
+	}
+	/*
+	* Check, if service is a special service (replacement service, special trip),
+	* different vehicles, times and reservations may not apply
+	*/
+	public function isSpecial() {
+		return $this->special;
 	}
 	/*
 	* Check, if service is cancelled
@@ -811,7 +845,8 @@ class DeutscheBahnStation {
 				} else {
 					$rt = $t;
 				}
-				$dir = isset($jsonJourney->abgangsOrt) ? $jsonJourney->abgangsOrt : "-";
+				// "abgangsOrt" is an object with locationId and name
+				$dir = isset($jsonJourney->abgangsOrt->name) ? $jsonJourney->abgangsOrt->name : "";
 			} else {
 				$t = new DateTime($jsonJourney->abgangsDatum);
 				if (isset($jsonJourney->ezAbgangsDatum)) {
@@ -819,9 +854,28 @@ class DeutscheBahnStation {
 				} else {
 					$rt = $t;
 				}
-				$dir = isset($jsonJourney->richtung) ? $jsonJourney->richtung : "-";
+				$dir = isset($jsonJourney->richtung) ? $jsonJourney->richtung : "";
 			}
 			$del = date_diff($t, $rt);
+
+			$special = isset($jsonJourney->produktGattungen) && $jsonJourney->produktGattungen == "ERSATZVERKEHR";
+			foreach (isset($jsonJourney->echtzeitNotizen) ? $jsonJourney->echtzeitNotizen : Array() as $note) {
+				if (isset($note->text) && preg_match('/Sonderfahrt|Ersatzfahrt|rsatzverkehr/', $note->text)) {
+					$special = true;
+				}
+			}
+			// Special services have no destination: take the EVA number of the last
+			// stop (first for arrivals) from the zuglaufId and look up its name
+			if ($dir === "" && isset($jsonJourney->zuglaufId)
+				&& preg_match($type == "ankunft" ? '/#FR#(\d+)#/' : '/#TO#(\d+)#/', $jsonJourney->zuglaufId, $m)) {
+				$name = $this->stationNameByEva($m[1]);
+				if (!is_null($name)) {
+					$dir = $name;
+				}
+			}
+			if ($dir === "") {
+				$dir = $special ? "Sonderfahrt" : "-";
+			}
 			$depStation = new DeutscheBahnStation(
 				$jsonJourney->abfrageOrt->name,
 				(isset($jsonJourney->abfrageOrt->stationId) ? $jsonJourney->abfrageOrt->stationId : -1),
@@ -846,7 +900,8 @@ class DeutscheBahnStation {
 				$dir,
 				$jsonJourney->produktGattung,
 				$jsonJourney->mitteltext,
-				isset($jsonJourney->zuglaufId) ? $jsonJourney->zuglaufId : NULL
+				isset($jsonJourney->zuglaufId) ? $jsonJourney->zuglaufId : NULL,
+				$special
 			);
 		}
 
