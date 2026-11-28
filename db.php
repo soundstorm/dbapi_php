@@ -71,9 +71,24 @@ trait DeutscheBahnApiRequest {
 		}
 		return $json;
 	}
+
+	/*
+	* Fetch the full run of a train by its zuglaufId.
+	*/
+	private function fetchTrainRun($trainRunId) {
+		if (!$trainRunId) {
+			throw new DeutscheBahnApiException("Keine Zuglauf-ID vorhanden");
+		}
+		$headers = Array(
+			"Accept: application/x.db.vendo.mob.zuglauf.v2+json",
+		);
+		return new DeutscheBahnTrainRun($this->requestJson("https://app.services-bahn.de/mob/zuglauf/".rawurlencode($trainRunId), $headers));
+	}
 }
 
 class DeutscheBahnJourney {
+	use DeutscheBahnApiRequest;
+
 	private $time;
 	private $realTime;
 	private $delay;
@@ -85,8 +100,10 @@ class DeutscheBahnJourney {
 	private $product;
 	private $productShort;
 	private $line;
+	private $trainRunId;
 
-	public function __construct($time, $realTime, $delay, $notes, $platform, $newPlatform, $depStation, $target, $product, $line) {
+	public function __construct($time, $realTime, $delay, $notes, $platform, $newPlatform, $depStation, $target, $product, $line, $trainRunId = NULL) {
+		$this->trainRunId   = $trainRunId;
 		$this->time         = $time;
 		$this->realTime     = $realTime;
 		$this->delay        = $delay;
@@ -190,6 +207,12 @@ class DeutscheBahnJourney {
 		return $this->line;
 	}
 	/*
+	* Full run of this train (all stops, notes, position) as DeutscheBahnTrainRun
+	*/
+	public function getTrainRun() {
+		return $this->fetchTrainRun($this->trainRunId);
+	}
+	/*
 	* Check, if service is cancelled
 	*/
 	public function isCancelled() {
@@ -201,6 +224,9 @@ class DeutscheBahnJourney {
 }
 
 class DeutscheBahnConnectionSection {
+	use DeutscheBahnApiRequest;
+
+	private $trainRunId;
 	private $type;
 	private $departure;
 	private $arrival;
@@ -219,6 +245,7 @@ class DeutscheBahnConnectionSection {
 
 	public function __construct($json) {
 		$this->type = $json->typ;
+		$this->trainRunId = isset($json->zuglaufId) ? $json->zuglaufId : NULL;
 		$this->stops = isset($json->halte) ? $json->halte : Array();
 		$first = count($this->stops) ? $this->stops[0] : $json;
 		$last = count($this->stops) ? $this->stops[count($this->stops) - 1] : $json;
@@ -312,6 +339,12 @@ class DeutscheBahnConnectionSection {
 		return $this->notes;
 	}
 	/*
+	* Full run of the train as DeutscheBahnTrainRun, not available for walks
+	*/
+	public function getTrainRun() {
+		return $this->fetchTrainRun($this->trainRunId);
+	}
+	/*
 	* All stops of this section as returned by the API
 	*/
 	public function getStops() {
@@ -360,6 +393,209 @@ class DeutscheBahnConnection {
 	}
 	public function getArrival() {
 		return $this->sections[count($this->sections) - 1]->getArrival();
+	}
+}
+
+class DeutscheBahnTrainRunStop {
+	private $name;
+	private $station;
+	private $arrival;
+	private $departure;
+	private $realArrival;
+	private $realDeparture;
+	private $platform;
+	private $newPlatform;
+	private $additional;
+	private $notes;
+
+	public function __construct($json) {
+		$this->name          = $json->ort->name;
+		$this->station       = $json->ort;
+		$this->arrival       = isset($json->ankunftsDatum) ? new DateTime($json->ankunftsDatum) : NULL;
+		$this->departure     = isset($json->abgangsDatum) ? new DateTime($json->abgangsDatum) : NULL;
+		$this->realArrival   = isset($json->ezAnkunftsDatum) ? new DateTime($json->ezAnkunftsDatum) : $this->arrival;
+		$this->realDeparture = isset($json->ezAbgangsDatum) ? new DateTime($json->ezAbgangsDatum) : $this->departure;
+		$this->platform      = isset($json->gleis) ? $json->gleis : '-';
+		$this->newPlatform   = isset($json->ezGleis) ? $json->ezGleis : NULL;
+		$this->additional    = !empty($json->istZusatzhalt);
+		$this->notes         = isset($json->echtzeitNotizen) ? $json->echtzeitNotizen : Array();
+	}
+	/*
+	* Station name
+	*/
+	public function getName() {
+		return $this->name;
+	}
+	/*
+	* Station as returned by the API (locationId, evaNr, position)
+	*/
+	public function getStation() {
+		return $this->station;
+	}
+	/*
+	* Scheduled arrival/departure as DateTime, null at the first/last stop
+	*/
+	public function getArrival() {
+		return $this->arrival;
+	}
+	public function getDeparture() {
+		return $this->departure;
+	}
+	/*
+	* Real time arrival/departure as DateTime, scheduled time if no real time is available
+	*/
+	public function getRealArrival() {
+		return $this->realArrival;
+	}
+	public function getRealDeparture() {
+		return $this->realDeparture;
+	}
+	/*
+	* Regular platform, '-' if no platforms are defined
+	*/
+	public function getPlatform() {
+		return $this->platform;
+	}
+	public function hasNewPlatform() {
+		return !is_null($this->newPlatform);
+	}
+	public function getNewPlatform() {
+		return $this->newPlatform;
+	}
+	/*
+	* Stop not in the regular timetable
+	*/
+	public function isAdditional() {
+		return $this->additional;
+	}
+	public function getNotes() {
+		return $this->notes;
+	}
+	/*
+	* Check, if the train does not stop here
+	*/
+	public function isCancelled() {
+		foreach ($this->notes as $note) {
+			if (isset($note->text) && $note->text == "Halt entfällt") return 1;
+		}
+		return 0;
+	}
+}
+
+class DeutscheBahnTrainRun {
+	private $date;
+	private $product;
+	private $productShort;
+	private $line;
+	private $direction;
+	private $trainNumber;
+	private $operator;
+	private $position;
+	private $schedule;
+	private $notes;
+	private $infoNotes;
+	private $attributes;
+	private $stops;
+
+	public function __construct($json) {
+		$this->date        = isset($json->reisetag) ? $json->reisetag : NULL;
+		$this->product     = isset($json->produktGattung) ? $json->produktGattung : "";
+		$this->direction   = isset($json->richtung) ? $json->richtung : "-";
+		$this->trainNumber = isset($json->zugnummer) ? $json->zugnummer : "";
+		$this->schedule    = isset($json->fahrplan) ? $json->fahrplan : NULL;
+		$this->notes       = isset($json->echtzeitNotizen) ? $json->echtzeitNotizen : Array();
+		$this->infoNotes   = isset($json->himNotizen) ? $json->himNotizen : Array();
+		$this->attributes  = isset($json->attributNotizen) ? $json->attributNotizen : Array();
+		$this->position    = (!empty($json->echtzeitPositionVorhanden) && isset($json->echtzeitposition)) ? $json->echtzeitposition : NULL;
+		$this->operator    = isset($json->echtzeitposition->basisInformationen->headerAdministration->betreiberName)
+			? $json->echtzeitposition->basisInformationen->headerAdministration->betreiberName : NULL;
+
+		// Same type/number split as DeutscheBahnJourney
+		$name = isset($json->mitteltext) ? trim((string)$json->mitteltext) : "";
+		if (preg_match('/^(\p{L}+)\s*(.*)$/u', $name, $m)) {
+			$this->productShort = $m[1];
+			$this->line         = $m[2];
+		} else {
+			$this->productShort = $name;
+			$this->line         = "";
+		}
+
+		$this->stops = Array();
+		foreach (isset($json->halte) ? $json->halte : Array() as $jsonStop) {
+			$this->stops[] = new DeutscheBahnTrainRunStop($jsonStop);
+		}
+	}
+	/*
+	* Travel day as Y-m-d
+	*/
+	public function getDate() {
+		return $this->date;
+	}
+	/*
+	* Generic product (STR/SBAHN/RB), type (STB/S/RE), number and direction as in DeutscheBahnJourney
+	*/
+	public function getProduct() {
+		return $this->product;
+	}
+	public function getProductShort() {
+		return $this->productShort;
+	}
+	public function getLine() {
+		return $this->line;
+	}
+	public function getDirection() {
+		return $this->direction;
+	}
+	/*
+	* Train number, e.g. 34536
+	*/
+	public function getTrainNumber() {
+		return $this->trainNumber;
+	}
+	/*
+	* Operator name if known, null otherwise
+	*/
+	public function getOperator() {
+		return $this->operator;
+	}
+	/*
+	* Live position data as returned by the API, null if not available
+	*/
+	public function getPosition() {
+		return $this->position;
+	}
+	public function hasPosition() {
+		return !is_null($this->position);
+	}
+	/*
+	* Operating days info (regulaererFahrplan, tageOhneFahrt) as returned by the API
+	*/
+	public function getSchedule() {
+		return $this->schedule;
+	}
+	/*
+	* Real time notes like delay cause or outage
+	*/
+	public function getNotes() {
+		return $this->notes;
+	}
+	/*
+	* Disruption and information messages for the run
+	*/
+	public function getInfoNotes() {
+		return $this->infoNotes;
+	}
+	/*
+	* Equipment/service notes like bicycle carriage
+	*/
+	public function getAttributes() {
+		return $this->attributes;
+	}
+	/*
+	* All stops as DeutscheBahnTrainRunStop
+	*/
+	public function getStops() {
+		return $this->stops;
 	}
 }
 
@@ -609,7 +845,8 @@ class DeutscheBahnStation {
 				$depStation,
 				$dir,
 				$jsonJourney->produktGattung,
-				$jsonJourney->mitteltext
+				$jsonJourney->mitteltext,
+				isset($jsonJourney->zuglaufId) ? $jsonJourney->zuglaufId : NULL
 			);
 		}
 
