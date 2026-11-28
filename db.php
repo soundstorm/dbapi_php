@@ -96,6 +96,7 @@ class DeutscheBahnJourney {
 		$this->depStation   = $depStation;
 		$this->target       = $target;
 		$this->product      = $product;
+		// Split into type (leading letters) and number/line, with or without space: "STB 7", "RE60", "S5", "Bus S1"
 		if (preg_match('/^(\p{L}+)\s*(.*)$/u', trim((string)$line), $m)) {
 			$this->productShort = $m[1];
 			$this->line         = $m[2];
@@ -199,6 +200,169 @@ class DeutscheBahnJourney {
 	}
 }
 
+class DeutscheBahnConnectionSection {
+	private $type;
+	private $departure;
+	private $arrival;
+	private $realDeparture;
+	private $realArrival;
+	private $origin;
+	private $destination;
+	private $platform;
+	private $newPlatform;
+	private $product;
+	private $productShort;
+	private $line;
+	private $direction;
+	private $notes;
+	private $stops;
+
+	public function __construct($json) {
+		$this->type = $json->typ;
+		$this->stops = isset($json->halte) ? $json->halte : Array();
+		$first = count($this->stops) ? $this->stops[0] : $json;
+		$last = count($this->stops) ? $this->stops[count($this->stops) - 1] : $json;
+
+		$this->departure = new DateTime($json->abgangsDatum);
+		$this->arrival = new DateTime($json->ankunftsDatum);
+		$this->realDeparture = isset($first->ezAbgangsDatum) ? new DateTime($first->ezAbgangsDatum) : $this->departure;
+		$this->realArrival = isset($last->ezAnkunftsDatum) ? new DateTime($last->ezAnkunftsDatum) : $this->arrival;
+		$this->origin = isset($first->ort) ? $first->ort->name : (isset($json->abgangsOrt) ? $json->abgangsOrt->name : "-");
+		$this->destination = isset($last->ort) ? $last->ort->name : (isset($json->ankunftsOrt) ? $json->ankunftsOrt->name : "-");
+		$this->platform = isset($first->gleis) ? $first->gleis : '-';
+		$this->newPlatform = isset($first->ezGleis) ? $first->ezGleis : NULL;
+		$this->product = isset($json->produktGattung) ? $json->produktGattung : "";
+		$this->direction = isset($json->richtung) ? $json->richtung : "-";
+		$this->notes = isset($json->echtzeitNotizen) ? $json->echtzeitNotizen : Array();
+
+		// Same type/number split as DeutscheBahnJourney
+		$name = isset($json->mitteltext) ? trim((string)$json->mitteltext) : "";
+		if (preg_match('/^(\p{L}+)\s*(.*)$/u', $name, $m)) {
+			$this->productShort = $m[1];
+			$this->line         = $m[2];
+		} else {
+			$this->productShort = $name;
+			$this->line         = "";
+		}
+	}
+	/*
+	* FAHRZEUG for a ride, FUSSWEG for a walk between stations
+	*/
+	public function getType() {
+		return $this->type;
+	}
+	public function isWalk() {
+		return $this->type != "FAHRZEUG";
+	}
+	/*
+	* Scheduled departure/arrival as DateTime
+	*/
+	public function getDeparture() {
+		return $this->departure;
+	}
+	public function getArrival() {
+		return $this->arrival;
+	}
+	/*
+	* Real time departure/arrival as DateTime, scheduled time if no real time is available
+	*/
+	public function getRealDeparture() {
+		return $this->realDeparture;
+	}
+	public function getRealArrival() {
+		return $this->realArrival;
+	}
+	/*
+	* Names of the first/last stop of this section
+	*/
+	public function getOrigin() {
+		return $this->origin;
+	}
+	public function getDestination() {
+		return $this->destination;
+	}
+	/*
+	* Regular platform at departure, '-' if not defined
+	*/
+	public function getPlatform() {
+		return $this->platform;
+	}
+	public function hasNewPlatform() {
+		return !is_null($this->newPlatform);
+	}
+	public function getNewPlatform() {
+		return $this->newPlatform;
+	}
+	/*
+	* Generic product (STR/SBAHN/RB/BUS), type (STB/S/RE) and number as in DeutscheBahnJourney
+	*/
+	public function getProduct() {
+		return $this->product;
+	}
+	public function getProductShort() {
+		return $this->productShort;
+	}
+	public function getLine() {
+		return $this->line;
+	}
+	public function getDirection() {
+		return $this->direction;
+	}
+	public function getNotes() {
+		return $this->notes;
+	}
+	/*
+	* All stops of this section as returned by the API
+	*/
+	public function getStops() {
+		return $this->stops;
+	}
+}
+
+class DeutscheBahnConnection {
+	private $duration;
+	private $transfers;
+	private $notes;
+	private $sections;
+
+	public function __construct($json) {
+		$this->duration = $json->reiseDauer;
+		$this->transfers = $json->umstiegeAnzahl;
+		$this->notes = isset($json->echtzeitNotizen) ? $json->echtzeitNotizen : Array();
+		$this->sections = Array();
+		foreach ($json->verbindungsAbschnitte as $jsonSection) {
+			$this->sections[] = new DeutscheBahnConnectionSection($jsonSection);
+		}
+	}
+	/*
+	* Travel time in minutes
+	*/
+	public function getDuration() {
+		return $this->duration;
+	}
+	public function getTransfers() {
+		return $this->transfers;
+	}
+	public function getNotes() {
+		return $this->notes;
+	}
+	/*
+	* Rides and walks as DeutscheBahnConnectionSection
+	*/
+	public function getSections() {
+		return $this->sections;
+	}
+	/*
+	* Scheduled start/end of the whole connection as DateTime
+	*/
+	public function getDeparture() {
+		return $this->sections[0]->getDeparture();
+	}
+	public function getArrival() {
+		return $this->sections[count($this->sections) - 1]->getArrival();
+	}
+}
+
 class DeutscheBahnStation {
 	use DeutscheBahnApiRequest;
 
@@ -277,61 +441,86 @@ class DeutscheBahnStation {
 		$this->filter = $filter;
 	}
 
-	/* Currently not working.
+	/*
+	* Make a location id usable for the connection search: drop the i=/p=/B=
+	* parts and append the fixed B=1/p= values the app sends.
 	*/
-	private function getConnection($dest, $date, $type) {
+	private static function connectionLocationId($locationId) {
+		$id = preg_replace('/@(?:i|p|B)=[^@]*/', '', str_replace("U=81", "U=80", $locationId));
+		return rtrim($id, "@")."@B=1@p=1706553807@";
+	}
+
+	private function getConnections($dest, $date, $type) {
 		if (is_null($date)) {
 			$date = new DateTime();
 		}
+		if ($dest instanceof DeutscheBahnStation) {
+			$dest = $dest->getStationNumber();
+		}
 		$headers = Array(
-			"Content-Type: application/x.db.vendo.mob.verbindungssuche.v8+json",
-			"Accept: application/x.db.vendo.mob.verbindungssuche.v8+json",
+			"Content-Type: application/x.db.vendo.mob.verbindungssuche.v9+json",
+			"Accept: application/x.db.vendo.mob.verbindungssuche.v9+json",
 		);
-		$req = Array();
-		$req['bahnBonusInfo'] = Array(
-			'activeBonusPoints' => 0,
-			'statusLevel' => 0
-		);
-		$req['einstiegsTypList'] = Array("STANDARD");
-		$req['fahrverguenstigungen'] = Array(
-			"deutschlandTicketVorhanden" => false,
-			"nurDeutschlandTicketVerbindungen" => false
-		);
-		$req['klasse'] = "KLASSE_2";
-		$req['reiseHin'] = Array(
-			"wunsch" => Array(
-				"abgangsLocationId" => preg_replace('/p=[\d]*/','p=1706553807', str_replace("U=81","U=80",$this->locationId)),
-				"economic" => true,
-				"verkehrsmittel" => $this->filter,
-				"viaLocations" => Array(),
-				"zeitWunsch" => Array(
-					"reiseDatum" => $date->format("Y-m-d\TH:i:sP"),
-					"zeitPunktArt" => $type
-				),
-				"zielLocationId" => preg_replace('/p=[\d]*/','p=1706553807',str_replace("U=81","U=80", substr($dest, 0, strpos($dest, "i="))))
+		$req = Array(
+			"reisendenProfil" => Array(
+				"reisende" => Array(
+					Array(
+						"ermaessigungen" => Array("KEINE_ERMAESSIGUNG KLASSENLOS"),
+						"reisendenTyp" => "ERWACHSENER"
+					)
+				)
+			),
+			"fahrverguenstigungen" => Array(
+				"nurDeutschlandTicketVerbindungen" => false,
+				"deutschlandTicketVorhanden" => false
+			),
+			"reservierungsKontingenteVorhanden" => false,
+			"klasse" => "KLASSE_2",
+			"einstiegsTypList" => Array("STANDARD"),
+			"reiseHin" => Array(
+				"wunsch" => Array(
+					"economic" => false,
+					"viaLocations" => Array(),
+					"zielLocationId" => self::connectionLocationId($dest),
+					"zeitWunsch" => Array(
+						"zeitPunktArt" => $type,
+						"reiseDatum" => $date->format("Y-m-d\TH:i:sP")
+					),
+					"verkehrsmittel" => Array("ALL"),
+					"nurFahrbar" => false,
+					"alternativeHalteBerechnung" => true,
+					"abgangsLocationId" => self::connectionLocationId($this->locationId)
+				)
 			)
 		);
-		$req['reisendenProfil'] = Array();
-		$req['reisendenProfil']['reisende'] = Array();
-		$req['reisendenProfil']['reisende'][0] = Array(
-			"ermaessigungen" => Array("KEINE_ERMAESSIGUNG KLASSENLOS"),
-			"reisendenTyp" => "ERWACHSENER"
-		);
-		$req['reservierungsKontingenteVorhanden'] = false;
-		$json = json_encode($req);
-		$this->requestJson("https://app.services-bahn.de/mob/angebote/fahrplan", $headers, $json);
-		return Null;
+		$response = $this->requestJson("https://app.services-bahn.de/mob/angebote/fahrplan", $headers, json_encode($req));
+		if (!isset($response->verbindungen) || !is_array($response->verbindungen)) {
+			throw new DeutscheBahnApiException("DB API lieferte unerwartete Antwortstruktur");
+		}
+
+		$connections = Array();
+		foreach ($response->verbindungen as $jsonConnection) {
+			$connections[] = new DeutscheBahnConnection($jsonConnection->verbindung);
+		}
+		return $connections;
 	}
 
-	/* Currently not working.
+	/*
+	* Connections from this station to $dest, departing at or after $date.
+	* @param dest  DeutscheBahnStation or location id of the destination
+	* @param date  DateTime, defaults to now
+	* Returns an array of DeutscheBahnConnection. All transport types are
+	* searched, setFilter() has no effect here.
 	*/
 	public function getConnectionDeparture($dest, $date = Null) {
-		return $this->getJourney($dest, $date, "ABFAHRT");
+		return $this->getConnections($dest, $date, "ABFAHRT");
 	}
-	/* Currently not working.
+	/*
+	* Connections from this station to $dest, arriving at or before $date.
+	* Parameters as in getConnectionDeparture().
 	*/
 	public function getConnectionArrival($dest, $date = Null) {
-		return $this->getJourney($dest, $date, "ANKUNFT");
+		return $this->getConnections($dest, $date, "ANKUNFT");
 	}
 
 	/*
