@@ -860,7 +860,9 @@ class DeutscheBahnStation {
 
 			$special = isset($jsonJourney->produktGattungen) && $jsonJourney->produktGattungen == "ERSATZVERKEHR";
 			foreach (isset($jsonJourney->echtzeitNotizen) ? $jsonJourney->echtzeitNotizen : Array() as $note) {
-				if (isset($note->text) && preg_match('/Sonderfahrt|Ersatzfahrt|rsatzverkehr/', $note->text)) {
+				// "<name>: Sonderfahrt" or "Ersatzfahrt für <number>" is the special service itself.
+				// "Für <number> verkehrt Ersatzfahrt ..." only announces it on the regular, cancelled service.
+				if (isset($note->text) && preg_match('/: Sonderfahrt$|^Ersatzfahrt f/', $note->text)) {
 					$special = true;
 				}
 			}
